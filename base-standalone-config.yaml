@@ -1,0 +1,124 @@
+# save a copy of this as config.yaml and adjust to your liking
+# Bot account details
+user:
+    credentials:
+        id: "@bot:example.com"
+        homeserver: https://example.com
+        access_token: foo
+        # If you want to enable encryption, set the device ID corresponding to the access token here.
+        # When using an appservice, you should use appservice login manually to generate a device ID and access token.
+        device_id: null
+    # Enable /sync? This is not needed for purely unencrypted webhook-based bots, but is necessary in most other cases.
+    sync: true
+    # Receive appservice transactions? This will add a /_matrix/app/v1/transactions endpoint on
+    # the HTTP server configured below. The base_path will not be applied for the /transactions path.
+    appservice: false
+    # When appservice mode is enabled, the hs_token for the appservice.
+    hs_token: null
+    # Automatically accept invites?
+    autojoin: false
+    # The displayname and avatar URL to set for the bot on startup.
+    # Set to "disable" to not change the the current displayname/avatar.
+    displayname: disable
+    avatar_url: disable
+
+    # Should events from the initial sync be ignored? This should usually always be true.
+    ignore_initial_sync: true
+    # Should events from the first sync after starting be ignored? This can be set to false
+    # if you want the bot to handle messages that were sent while the bot was down.
+    ignore_first_sync: true
+
+# Web server settings. These will only take effect if the plugin requests it using `webapp: true` in the meta file,
+# or if user -> appservice is set to true.
+server:
+    # The IP and port to listen to.
+    hostname: 0.0.0.0
+    port: 29316
+    # The base path where the plugin's web resources will be served. Unlike the normal mode,
+    # the webserver is dedicated for a single bot in standalone mode, so the default path
+    # is just /. If you want to emulate normal mode, set this to /_matrix/maubot/plugin/something
+    base_path: /
+    # The public URL where the resources are available. The base path is automatically appended to this.
+    public_url: https://example.com
+
+# The database for the plugin. Used for plugin data, the sync token and e2ee data (if enabled).
+# SQLite and Postgres are supported.
+database: sqlite:/data/bot.db
+
+# Additional arguments for asyncpg.create_pool() or sqlite3.connect()
+# https://magicstack.github.io/asyncpg/current/api/index.html#asyncpg.pool.create_pool
+# https://docs.python.org/3/library/sqlite3.html#sqlite3.connect
+# For sqlite, min_size is used as the connection thread pool size and max_size is ignored.
+database_opts:
+    min_size: 1
+    max_size: 10
+
+# Config for the plugin. Refer to the plugin's base-config.yaml to find what (if anything) to put here.
+plugin_config: 
+  # command to trigger the bot
+  command_aliases:
+  - sso
+  - auth
+  admin_token: foobar
+
+  # URL endpoint of the Authentik server, no trailing slash!
+  ak_url: https://auth.example.com
+
+  # identifier (UUID) of the specific FLOW to use in authentik for this invitation
+  # you must have invitations configured in your Authentik instance, and they will
+  # be associated with a specific flow!
+  flow_id: someUUID
+
+  # the html-formatted text you would like the bot to respond with
+  # when a new token is generated. you may use the following variables:
+  # {token} for the registration token
+  # {ak_url} for the authentik server url set in this config
+  # {expiration} for the expiration value set in this config
+  #
+  # if unset, a default message will be used.
+  #
+  # example message:
+  #
+  message: |
+      <em>Invitation link created! Share the following message with your invitee:</em><br />
+      <br />
+      Your single-use url for registering is:<br />
+      {ak_url}/if/flow/{slug}/?itoken={token}<br />
+      This invite token will expire in {expiration} days.<br />
+      It only works once, so only visit the link when you're ready to sign up!<br />
+      If it expires before use, you must request a new token.
+
+  # the duration the invitation should be valid, in days, before expiring
+  expiration: 3
+
+  # approved members who can generate invite tokens. leave empty to allow everyone.
+  allowed_users: []
+
+  # people who should be denied from generating invites. ignored if using allowed_users.
+  disallowed_users: []
+
+  # whether to enable the web interface for generating invites
+  serve_web: true
+
+# Standard Python logging configuration
+logging:
+    version: 1
+    formatters:
+        colored:
+            (): maubot.lib.color_log.ColorFormatter
+            format: "[%(asctime)s] [%(levelname)s@%(name)s] %(message)s"
+    handlers:
+        console:
+            class: logging.StreamHandler
+            formatter: colored
+    loggers:
+        maubot:
+            level: DEBUG
+        mau:
+            level: DEBUG
+        aiohttp:
+            level: INFO
+    root:
+        level: DEBUG
+        handlers: [console]
+

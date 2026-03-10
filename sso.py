@@ -26,6 +26,7 @@ class Authentik(Plugin):
     async def start(self) -> None:
         await super().start()
         self.config.load_and_update()
+        self.log.debug(f"DEBUG webapp served at {self.webapp_url}")
         
     @classmethod
     def get_config_class(cls) -> Type[BaseProxyConfig]:
