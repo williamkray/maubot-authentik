@@ -1,4 +1,4 @@
-from typing import Optional, Type
+from typing import Any, Optional, Tuple, Type
 
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from maubot import Plugin, MessageEvent
@@ -21,6 +21,8 @@ class Config(BaseProxyConfig):
         helper.copy("expiration")
         helper.copy("message")
         helper.copy("serve_web")
+        helper.copy("group_admins")
+        helper.copy("manageable_groups")
 
 class Authentik(Plugin):
     async def start(self) -> None:
@@ -52,6 +54,96 @@ class Authentik(Plugin):
     def set_api_endpoints(self) -> None:
         self.config["api_url"] = self.config["ak_url"] + "/api/v3/stages/invitation/invitations/"
 
+    def ak_headers(self) -> dict:
+        return {
+            'Authorization': f"Bearer {self.config['admin_token']}",
+            'Content-Type': 'application/json'
+            }
+
+    async def ak_request(self, method: str, path: str, **kwargs) -> Tuple[int, Any]:
+        """Call the Authentik API at /api/v3/<path>. Returns (status, body), where body
+        is parsed JSON when possible, otherwise raw text (None for empty responses)."""
+        url = f"{self.config['ak_url']}/api/v3/{path}"
+        async with self.http.request(method, url, headers=self.ak_headers(), **kwargs) as resp:
+            status = resp.status
+            text = await resp.text()
+        if not text:
+            return status, None
+        try:
+            return status, json.loads(text)
+        except ValueError:
+            return status, text
+
+    async def can_manage_groups(self, evt: MessageEvent) -> bool:
+        if evt.sender not in (self.config["group_admins"] or []):
+            await evt.reply("You don't have permission to manage groups.")
+            return False
+        return True
+
+    def resolve_manageable_group(self, group: str) -> Optional[str]:
+        """Return the configured (canonical) group name if `group` is in manageable_groups
+        (case-insensitive), else None."""
+        for name in (self.config["manageable_groups"] or []):
+            if name.lower() == group.lower():
+                return name
+        return None
+
+    def to_ak_username(self, user: str) -> str:
+        """Accept an Authentik username or a Matrix ID; a Matrix ID maps to its localpart.
+        Matrix IDs from other homeservers are rejected (ValueError) so we never act on
+        an unrelated local account that happens to share the localpart."""
+        user = user.strip()
+        if user.startswith("@") and ":" in user:
+            localpart, server = user[1:].split(":", 1)
+            own_server = str(self.client.mxid).split(":", 1)[1]
+            if server != own_server:
+                raise ValueError(f"`{user}` is not on this homeserver ({own_server}); "
+                                 "use their Authentik username instead")
+            return localpart
+        return user
+
+    async def is_privileged_group(self, group: dict) -> bool:
+        """True if the group, or any ancestor (membership is inherited in Authentik),
+        grants superuser."""
+        seen = set()
+        pending = [group]
+        while pending:
+            g = pending.pop()
+            if g.get("pk") in seen:
+                continue
+            seen.add(g.get("pk"))
+            if g.get("is_superuser"):
+                return True
+            parents = list(g.get("parents") or [])
+            if g.get("parent"):
+                parents.append(g["parent"])
+            for parent_pk in parents:
+                if parent_pk in seen:
+                    continue
+                status, body = await self.ak_request("GET", f"core/groups/{parent_pk}/")
+                if status != 200 or not isinstance(body, dict):
+                    raise LookupError(f"parent group lookup failed (HTTP {status})")
+                pending.append(body)
+        return False
+
+    async def lookup_group(self, name: str) -> dict:
+        status, body = await self.ak_request("GET", "core/groups/", params={"name": name})
+        if status != 200 or not isinstance(body, dict):
+            raise LookupError(f"group lookup failed (HTTP {status})")
+        matches = [g for g in body.get("results", []) if g.get("name") == name]
+        if len(matches) != 1:
+            raise LookupError(f"group `{name}` not found in Authentik")
+        return matches[0]
+
+    async def lookup_user(self, username: str) -> dict:
+        status, body = await self.ak_request("GET", "core/users/", params={"username": username})
+        if status != 200 or not isinstance(body, dict):
+            raise LookupError(f"user lookup failed (HTTP {status})")
+        matches = [u for u in body.get("results", []) if u.get("username") == username]
+        if len(matches) != 1:
+            raise LookupError(f"user `{username}` not found in Authentik")
+        return matches[0]
+
     def sanitize(self, username) -> str:
         sanitized_name = re.sub(r"[^a-zA-Z0-9]", '', username).lower()
         return sanitized_name
@@ -73,32 +165,21 @@ class Authentik(Plugin):
         if not await self.can_manage(evt):
             return
 
-        self.set_api_endpoints()
         invitee = self.sanitize(invitee)
 
         ex_date = datetime.datetime.strftime( \
                 (datetime.datetime.now() + datetime.timedelta(days=self.config["expiration"])), \
                 "%Y-%m-%dT%H:%M")
         self.log.debug(f"DEBUG ex_date is set to {ex_date}")
-        headers = {
-            'Authorization': f"Bearer {self.config['admin_token']}",
-            'Content-Type': 'application/json'
-            }
-        
         try:
-            flow_id = self.config["flow_id"]
-            response = await self.http.post(f"{self.config['api_url']}", headers=headers, \
+            status, resp_json = await self.ak_request("POST", "stages/invitation/invitations/", \
                     json={"name": invitee, "fixed_data": {"attributes.notes": f"invited by {evt.sender}"}, "expires": ex_date, "single_use": True,
-                          "flow": flow_id})
-            status = response.status
-            resp_json = await response.json()
+                          "flow": self.config["flow_id"]})
             self.log.debug(f"DEBUG resp_json is: {resp_json}")
         except Exception as e:
-            body = await response.text()
-            await evt.respond(f"Uh oh! I got a {status} response from your registration endpoint:<br /> \
-                        {body}<br /> \
-                        which prompted me to produce this error:<br /> \
-                        <code>{e.message}</code>", allow_html=True)
+            self.log.exception(e)
+            await evt.respond(f"Uh oh! I couldn't reach your registration endpoint:<br /> \
+                        <code>{e}</code>", allow_html=True)
             return None
         try:
             token = resp_json['pk']
@@ -380,19 +461,125 @@ class Authentik(Plugin):
         if not await self.can_manage(evt):
             return
 
-        self.set_api_endpoints()
-
-        headers = {
-            'Authorization': f"Bearer {self.config['admin_token']}"
-            }
-
         try:
-            response = await self.http.get(self.config['api_url'], headers=headers)
-            resp_json = await response.json()
+            status, resp_json = await self.ak_request("GET", "stages/invitation/invitations/")
             invites = [i["name"] for i in resp_json['results']]
         except Exception as e:
-            await evt.respond(f"request failed: {e.message}")
+            self.log.exception(e)
+            await evt.respond(f"request failed: {e}")
             return None
         
         # this isn't formatted nicely but i don't really care that much
         await evt.respond(f"<pre><code format=json>{invites}</code></pre>", allow_html=True)
+
+    @sso.subcommand("group", help="Manage Authentik group membership.")
+    async def group(self, evt: MessageEvent) -> None:
+        pass
+
+    async def _check_group_command(self, evt: MessageEvent, group: str) -> Optional[str]:
+        """Shared permission/allowlist checks. Returns the canonical group name or None."""
+        await evt.mark_read()
+        if not await self.can_manage_groups(evt):
+            return None
+        group = group.strip().strip('"\'').strip()
+        if not group:
+            await evt.reply("please tell me which group")
+            return None
+        canonical = self.resolve_manageable_group(group)
+        if canonical is None:
+            await evt.reply(f"`{group}` is not in the list of groups I'm allowed to manage.")
+            return None
+        return canonical
+
+    async def _change_membership(self, evt: MessageEvent, user: str, group: str, action: str) -> None:
+        group_name = await self._check_group_command(evt, group)
+        if group_name is None:
+            return
+        try:
+            username = self.to_ak_username(user)
+        except ValueError as e:
+            await evt.reply(str(e))
+            return
+        if not username:
+            await evt.reply("please tell me which user")
+            return
+        try:
+            ak_group = await self.lookup_group(group_name)
+            if action == "add_user" and await self.is_privileged_group(ak_group):
+                self.log.warning(f"{evt.sender} tried to add {username} to superuser group {group_name}")
+                await evt.reply(f"`{group_name}` (or a parent group) grants superuser; refusing.")
+                return
+            ak_user = await self.lookup_user(username)
+            status, body = await self.ak_request(
+                "POST", f"core/groups/{ak_group['pk']}/{action}/", json={"pk": ak_user["pk"]})
+        except LookupError as e:
+            await evt.reply(str(e))
+            return
+        except Exception as e:
+            self.log.exception(e)
+            await evt.reply(f"request to Authentik failed: {e}")
+            return
+
+        if status not in (200, 204):
+            self.log.error(f"{action} {username} -> {group_name} failed: HTTP {status} {body}")
+            await evt.reply(f"Authentik refused that (HTTP {status}): {body}")
+            return
+
+        verb = "added" if action == "add_user" else "removed"
+        prep = "to" if action == "add_user" else "from"
+        self.log.info(f"{evt.sender} {verb} {username} {prep} group {group_name}")
+        await evt.reply(f"{verb} `{username}` {prep} `{group_name}`")
+
+    @group.subcommand("add", help="Add a user to a group: group add <user> <group>")
+    @command.argument("user", "username or Matrix ID", required=True)
+    @command.argument("group", "group name", pass_raw=True, required=True)
+    async def group_add(self, evt: MessageEvent, user: str, group: str) -> None:
+        await self._change_membership(evt, user, group, "add_user")
+
+    @group.subcommand("remove", help="Remove a user from a group: group remove <user> <group>")
+    @command.argument("user", "username or Matrix ID", required=True)
+    @command.argument("group", "group name", pass_raw=True, required=True)
+    async def group_remove(self, evt: MessageEvent, user: str, group: str) -> None:
+        await self._change_membership(evt, user, group, "remove_user")
+
+    @group.subcommand("list", help="List manageable groups, or members of a group: group list [group]")
+    @command.argument("group", "group name", pass_raw=True, required=False)
+    async def group_list(self, evt: MessageEvent, group: str) -> None:
+        if not (group or "").strip().strip('"\'').strip():
+            await evt.mark_read()
+            if not await self.can_manage_groups(evt):
+                return
+            groups = self.config["manageable_groups"] or []
+            if not groups:
+                await evt.reply("No groups are configured as manageable (`manageable_groups` is empty).")
+                return
+            await evt.reply("Groups I can manage:\n" + "\n".join(f"- {g}" for g in groups))
+            return
+        group_name = await self._check_group_command(evt, group)
+        if group_name is None:
+            return
+        try:
+            ak_group = await self.lookup_group(group_name)
+            members = []
+            page = 1
+            while True:
+                status, body = await self.ak_request("GET", "core/users/", params={
+                    "groups_by_pk": ak_group["pk"], "page": page, "page_size": 100})
+                if status != 200 or not isinstance(body, dict):
+                    raise LookupError(f"member lookup failed (HTTP {status})")
+                members += [u["username"] for u in body.get("results", [])]
+                if not body.get("pagination", {}).get("next"):
+                    break
+                page += 1
+        except LookupError as e:
+            await evt.reply(str(e))
+            return
+        except Exception as e:
+            self.log.exception(e)
+            await evt.reply(f"request to Authentik failed: {e}")
+            return
+
+        if not members:
+            await evt.reply(f"`{group_name}` has no members.")
+            return
+        await evt.reply(f"**{group_name}** ({len(members)}):\n" + "\n".join(f"- {m}" for m in sorted(members)))

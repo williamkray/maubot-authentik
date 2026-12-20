@@ -14,13 +14,36 @@ there may be a simpler way to do this, but this worked for me.
 
 once your bot is running, simply use the command
 
-    !ak invite John Doe
+    !sso invite John Doe
 
 to generate an invitation link with some generic text you can copy-paste when sharing it with your invitee!
 
 to list all outstanding invitation links:
 
-    !invite list
+    !sso list
+
+## group management
+
+the bot can add and remove users from authentik groups:
+
+    !sso group add <user> <group>
+    !sso group remove <user> <group>
+    !sso group list           # list the groups the bot is allowed to manage
+    !sso group list <group>   # list members of a group
+
+`<user>` is an authentik username, or a matrix ID on the bot's own homeserver (e.g. `@bob:example.com`), in which
+case the localpart (`bob`) is used as the authentik username. matrix IDs from other homeservers are rejected. `<group>` is everything after the user, so group names with spaces work as-is.
+
+group management is **off by default**. to enable it, set both of these in the config:
+
+- `group_admins`: matrix users allowed to run group commands (independent of `allowed_users`)
+- `manageable_groups`: the authentik groups the bot may touch. anything else is refused, so the bot can't be used to
+  grant itself admin rights. keep privileged groups out of this list! as a backstop, the bot also refuses to add
+  anyone to a group that is, or inherits from, a superuser group.
+
+the admin token needs permission to view users/groups and to change group membership.
+
+## web endpoint
 
 this bot now also includes a web endpoint for users to use instead of having to remember a bot command! it is assumed that the maubot instance running this bot is behind Authentik forwardauth proxy, and is correctly passing headers to the web endpoint. if you set that up, you can safely enable the web endpoint in this plugin's config.
 

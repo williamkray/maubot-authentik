@@ -100,6 +100,15 @@ plugin_config:
   # whether to enable the web interface for generating invites
   serve_web: true
 
+  # matrix users allowed to run the `group` commands (add/remove/list).
+  # this is separate from allowed_users. leave empty to disable group management entirely.
+  group_admins: []
+
+  # authentik groups the bot is allowed to manage. groups not listed here are refused,
+  # so the bot can never be used to e.g. add someone to "authentik Admins".
+  # leave empty to disable group management entirely.
+  manageable_groups: []
+
 # Standard Python logging configuration
 logging:
     version: 1
