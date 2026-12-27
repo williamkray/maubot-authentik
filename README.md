@@ -1,3 +1,5 @@
+> **This project has moved.** Its home is now <https://git.mssj.me/jobmachine/maubot-authentik>. This GitHub repository is a mirror of that one; please go there for the latest code and releases.
+
 this is a [maubot](https://github.com/maubot/maubot) plugin which interacts with Authentik APIs to manage invitations
 via your pre-configured invitation enrollment flow. if you do not know what that means, this bot is not for you.
 
