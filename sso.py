@@ -4,11 +4,29 @@ from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from maubot import Plugin, MessageEvent
 from maubot.handlers import command, web
 from mautrix.types import EventType
+from aiohttp import ClientTimeout
 from aiohttp.web import Request, Response, json_response, HTTPFound
 
+import asyncio
+import hmac
 import json
 import datetime
 import re
+import time
+from urllib.parse import quote
+
+AVATAR_USER_RE = re.compile(r"[a-z0-9._=-]{1,64}")
+AVATAR_MXC_RE = re.compile(r"mxc://([^/]+)/([A-Za-z0-9_-]+)")
+# strict allowlist: the upstream type is echoed back in our response header, so anything odd
+# (control characters, svg, parameters) must not get through
+AVATAR_CTYPE_RE = re.compile(r"image/(png|jpeg|gif|webp)")
+AVATAR_BUDGET = 3.8  # seconds for the whole request (authentik gives up after 5)
+AVATAR_STEP_TIMEOUT = 1.7  # per upstream request, two of them fit in the budget
+AVATAR_MAX_BYTES = 256 * 1024
+AVATAR_CACHE_MAX = 128
+AVATAR_TTL_OK = 300
+AVATAR_TTL_MISS = 60
+AVATAR_MAX_FETCHES = 8
 
 class Config(BaseProxyConfig):
     def do_update(self, helper: ConfigUpdateHelper) -> None:
@@ -23,12 +41,24 @@ class Config(BaseProxyConfig):
         helper.copy("serve_web")
         helper.copy("group_admins")
         helper.copy("manageable_groups")
+        helper.copy("serve_avatars")
+        helper.copy("avatar_homeserver")
+        helper.copy("avatar_token")
 
 class Authentik(Plugin):
     async def start(self) -> None:
         await super().start()
         self.config.load_and_update()
         self.log.debug(f"DEBUG webapp served at {self.webapp_url}")
+        self._check_avatar_token()
+
+    def _check_avatar_token(self) -> None:
+        # yaml turns unquoted values like 12345, 0123 or 12e45 into numbers (or false/0 into booleans),
+        # which then no longer match the string pasted into the avatar url
+        tok = self.config.get("avatar_token", "")
+        if tok is not None and tok != "" and not isinstance(tok, str):
+            self.log.warning(f"avatar_token is a {type(tok).__name__}, not a string: put it in quotes "
+                             "in the config, otherwise it may not match the token in your avatar url")
         
     @classmethod
     def get_config_class(cls) -> Type[BaseProxyConfig]:
@@ -235,6 +265,150 @@ class Authentik(Plugin):
                 await evt.respond("snap, something went wrong, no cap.", edits=r)
         else:
             await evt.reply(msg, allow_html=True)
+
+    # --- avatar proxy -------------------------------------------------------
+    # authentik probes avatar urls with a HEAD request and marks the whole host
+    # unavailable for 8h on any timeout or non-404 error, so everything below
+    # must end in either 200 (image) or 404.
+
+    def _avatar_state(self) -> dict:
+        st = getattr(self, "_avatar_st", None)
+        if st is None:
+            st = self._avatar_st = {
+                "cache": {},
+                "inflight": {},
+                "sem": asyncio.Semaphore(AVATAR_MAX_FETCHES),
+            }
+        return st
+
+    def _avatar_homeserver(self) -> str:
+        return self.config.get("avatar_homeserver", "") or str(self.client.mxid).split(":", 1)[1]
+
+    @staticmethod
+    async def _read_capped(resp, cap: int) -> Optional[bytes]:
+        if (resp.content_length or 0) > cap:
+            return None
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(16384):
+            data += chunk
+            if len(data) > cap:
+                return None
+        return bytes(data)
+
+    async def _avatar_fetch(self, username: str) -> Optional[Tuple[str, bytes]]:
+        hs = self._avatar_homeserver()
+        base = str(self.client.api.base_url).rstrip("/")
+        timeout = ClientTimeout(total=AVATAR_STEP_TIMEOUT)
+        url = f"{base}/_matrix/client/v3/profile/{quote(f'@{username}:{hs}', safe='')}"
+        async with self.http.get(url, allow_redirects=False, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = await self._read_capped(resp, 65536)
+        if raw is None:
+            return None
+        avatar = json.loads(raw).get("avatar_url")
+        m = AVATAR_MXC_RE.fullmatch(avatar) if isinstance(avatar, str) else None
+        if not m or m.group(1) != hs:
+            return None
+        url = (f"{base}/_matrix/client/v1/media/thumbnail/{quote(m.group(1), safe='')}/"
+               f"{quote(m.group(2), safe='')}?width=96&height=96&method=crop")
+        headers = {"Authorization": f"Bearer {self.client.api.token}"}
+        async with self.http.get(url, headers=headers, allow_redirects=False, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if not AVATAR_CTYPE_RE.fullmatch(ctype):
+                return None
+            body = await self._read_capped(resp, AVATAR_MAX_BYTES)
+        return (ctype, body) if body else None
+
+    async def _avatar_fetch_cached(self, username: str) -> Optional[Tuple[str, bytes]]:
+        st = self._avatar_state()
+        result = None
+        try:
+            async def run():
+                async with st["sem"]:
+                    return await self._avatar_fetch(username)
+            result = await asyncio.wait_for(run(), AVATAR_BUDGET)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.log.debug(f"avatar fetch failed: {type(e).__name__}")
+        cache = st["cache"]
+        now = time.monotonic()
+        for k in [k for k, v in cache.items() if v[0] <= now]:
+            del cache[k]
+        cache.pop(username, None)
+        while len(cache) >= AVATAR_CACHE_MAX:
+            del cache[next(iter(cache))]
+        cache[username] = (now + (AVATAR_TTL_OK if result else AVATAR_TTL_MISS), result)
+        return result
+
+    async def _avatar_lookup(self, username: str, timeout: float = AVATAR_BUDGET) -> Optional[Tuple[str, bytes]]:
+        st = self._avatar_state()
+        hit = st["cache"].get(username)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        inflight = st["inflight"]
+        task = inflight.get(username)
+        if task is None:
+            task = asyncio.ensure_future(self._avatar_fetch_cached(username))
+            inflight[username] = task
+
+            def done(t, username=username):
+                if inflight.get(username) is t:
+                    del inflight[username]
+                if not t.cancelled():
+                    t.exception()  # mark retrieved
+
+            task.add_done_callback(done)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    @web.get("/avatar/{token}/{username}")
+    @web.head("/avatar/{token}/{username}")
+    @web.get("/avatar/{username}")
+    @web.head("/avatar/{username}")
+    async def avatar(self, req: Request) -> Response:
+        not_found = lambda: Response(status=404, headers={"Cache-Control": "no-store"})
+        try:
+            if not self.config.get("serve_avatars", False) or req.query_string:
+                return not_found()
+            # optional shared secret in the path: /avatar/<token>/<username>. when avatar_token is
+            # set only the tokened form works, otherwise only the plain form does. every mismatch
+            # is the same 404 as any other failure (authentik must never see a 403).
+            expected = str(self.config.get("avatar_token", "") or "")
+            given = req.match_info.get("token")
+            if expected:
+                if given is None or not hmac.compare_digest(given.encode(), expected.encode()):
+                    return not_found()
+            elif given is not None:
+                return not_found()
+            username = req.match_info["username"].lower()
+            if not AVATAR_USER_RE.fullmatch(username):
+                return not_found()
+            result = await self._avatar_lookup(username)
+            if result is None:
+                return not_found()
+            ctype, body = result
+            return Response(body=body, headers={
+                "Content-Type": ctype,
+                "Cache-Control": "public, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'",
+            })
+        except asyncio.CancelledError:
+            # only propagate if this handler itself is being cancelled; a cancelled
+            # shared fetch must not take down the waiters
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            return not_found()
+        except Exception as e:
+            self.log.debug(f"avatar request failed: {type(e).__name__}")
+            return not_found()
 
     @web.get("/")
     async def redirection(self, req: Request) -> Response:

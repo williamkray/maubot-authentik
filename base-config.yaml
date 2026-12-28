@@ -52,3 +52,22 @@ group_admins: []
 # so the bot can never be used to e.g. add someone to "authentik Admins".
 # leave empty to disable group management entirely.
 manageable_groups: []
+
+# whether to serve the unauthenticated avatar proxy at <plugin path>/avatar/<username>.
+# it looks up the matrix profile picture of @<username>:<homeserver> and returns a 96x96
+# thumbnail, so authentik can use it as a user avatar. independent of serve_web.
+# when false the route answers 404.
+serve_avatars: false
+
+# the matrix homeserver (server name, e.g. "example.com") whose users and media the avatar proxy
+# serves. users are looked up as @<username>:<this> and only mxc:// avatars hosted
+# on this same server are fetched. leave empty to use the bot's own homeserver.
+avatar_homeserver: ""
+
+# optional shared secret that must appear in the avatar url, which then becomes
+# /avatar/<avatar_token>/<username>. when set, the plain /avatar/<username> form stops working.
+# this only keeps casual scrapers and crawlers out: the token is part of the url every logged-in
+# browser loads, so anyone who can see the avatars can see it. use a long random string of letters,
+# digits, '-' and '_' (e.g. `openssl rand -hex 16`), and keep it in quotes, otherwise yaml may
+# read something like 12e45 as a number. leave empty ("") to disable.
+avatar_token: ""
